@@ -25,6 +25,12 @@ const safeJson = (value, fallback = {}) => {
 const money = (value) => Math.max(0, Math.round(Number(value) || 0));
 const toSlug = (value) => String(value || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9ก-๙]+/g, "-").replace(/^-|-$/g, "").slice(0, 72) || id().slice(0, 8);
 const text = (value, max = 500) => String(value ?? "").trim().slice(0, max);
+const sqlDateTime = (value) => {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) throw new Error("รูปแบบวันเวลาไม่ถูกต้อง");
+  return date.toISOString().slice(0, 19).replace("T", " ");
+};
 const parseCookie = (header, name) => {
   const part = (header || "").split(";").map(x => x.trim()).find(x => x.startsWith(name + "="));
   return part ? decodeURIComponent(part.slice(name.length + 1)) : "";
@@ -898,14 +904,14 @@ async function routeApi(request, env, ctx) {
       const b=await request.json();const contentId=id();const title=text(b.title,160);const type=text(b.content_type,30);
       if(!title||!["banner","announcement","faq","article"].includes(type))return fail("ข้อมูลเนื้อหาไม่ถูกต้อง");
       const slug=toSlug(b.slug||title)+"-"+contentId.slice(0,5);
-      await run(env.DB,"INSERT INTO site_content (id,content_type,slug,title,content,image_key,is_active,sort_order,starts_at,ends_at) VALUES (?,?,?,?,?,?,?,?,?,?)",contentId,type,slug,title,text(b.content,5000),text(b.image_key,240)||null,b.is_active===false?0:1,money(b.sort_order),b.starts_at||null,b.ends_at||null);
+      await run(env.DB,"INSERT INTO site_content (id,content_type,slug,title,content,image_key,is_active,sort_order,starts_at,ends_at) VALUES (?,?,?,?,?,?,?,?,?,?)",contentId,type,slug,title,text(b.content,5000),text(b.image_key,240)||null,b.is_active===false?0:1,money(b.sort_order),sqlDateTime(b.starts_at),sqlDateTime(b.ends_at));
       await activity(env,admin,"content_created","site_content",contentId,{type},request);
       return json({ok:true,id:contentId},201);
     }
     const contentMatch=path.match(/^\/api\/admin\/content\/([^/]+)$/);
     if(contentMatch && method==="PATCH"){
       const b=await request.json();
-      await run(env.DB,"UPDATE site_content SET title=?,content=?,image_key=?,is_active=?,sort_order=?,starts_at=?,ends_at=?,updated_at=datetime('now') WHERE id=?",text(b.title,160),text(b.content,5000),text(b.image_key,240)||null,b.is_active?1:0,money(b.sort_order),b.starts_at||null,b.ends_at||null,decodeURIComponent(contentMatch[1]));
+      await run(env.DB,"UPDATE site_content SET title=?,content=?,image_key=?,is_active=?,sort_order=?,starts_at=?,ends_at=?,updated_at=datetime('now') WHERE id=?",text(b.title,160),text(b.content,5000),text(b.image_key,240)||null,b.is_active?1:0,money(b.sort_order),sqlDateTime(b.starts_at),sqlDateTime(b.ends_at),decodeURIComponent(contentMatch[1]));
       return json({ok:true});
     }
     if (path === "/api/admin/categories" && method === "GET") return json({ ok: true, categories: await all(env.DB, "SELECT * FROM categories ORDER BY sort_order,name") });
@@ -1015,7 +1021,7 @@ async function routeApi(request, env, ctx) {
       if (!/^[A-Z0-9_-]{3,32}$/.test(code)) return fail("รหัสคูปองต้องเป็นภาษาอังกฤษ ตัวเลข หรือ _ -");
       await run(env.DB,
         "INSERT INTO coupons (id,code,description,discount_type,discount_value,min_order,max_discount,usage_limit,per_user_limit,starts_at,ends_at,is_active) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        couponId, code, text(b.description, 300), b.discount_type === "fixed" ? "fixed" : "percent", money(b.discount_value), money(b.min_order), b.max_discount == null ? null : money(b.max_discount), b.usage_limit == null ? null : money(b.usage_limit), Math.max(1, money(b.per_user_limit || 1)), b.starts_at || null, b.ends_at || null, b.is_active === false ? 0 : 1
+        couponId, code, text(b.description, 300), b.discount_type === "fixed" ? "fixed" : "percent", money(b.discount_value), money(b.min_order), b.max_discount == null ? null : money(b.max_discount), b.usage_limit == null ? null : money(b.usage_limit), Math.max(1, money(b.per_user_limit || 1)), sqlDateTime(b.starts_at), sqlDateTime(b.ends_at), b.is_active === false ? 0 : 1
       );
       await activity(env, admin, "coupon_created", "coupon", couponId, { code }, request);
       return json({ ok: true, id: couponId }, 201);
@@ -1033,7 +1039,7 @@ async function routeApi(request, env, ctx) {
       const product = await first(env.DB, "SELECT id,product_type FROM products WHERE id=?", b.product_id);
       if (!product) return fail("ไม่พบสินค้า");
       await run(env.DB, "INSERT INTO flash_sales (id,product_id,title,discount_percent,stock_limit,starts_at,ends_at,is_active) VALUES (?,?,?,?,?,?,?,1)",
-        saleId, product.id, text(b.title, 120), Math.max(1, Math.min(90, money(b.discount_percent))), b.stock_limit == null ? null : money(b.stock_limit), b.starts_at, b.ends_at);
+        saleId, product.id, text(b.title, 120), Math.max(1, Math.min(90, money(b.discount_percent))), b.stock_limit == null ? null : money(b.stock_limit), sqlDateTime(b.starts_at), sqlDateTime(b.ends_at));
       return json({ ok: true, id: saleId }, 201);
     }
     if (path === "/api/admin/flash-sales" && method === "PATCH") {
