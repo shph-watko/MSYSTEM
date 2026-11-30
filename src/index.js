@@ -595,12 +595,16 @@ async function routeApi(request, env, ctx) {
     const claims = await verifyGoogleToken(body.credential, env.GOOGLE_CLIENT_ID);
     const email = String(claims.email).toLowerCase();
     const existing = await first(env.DB, "SELECT * FROM users WHERE google_sub=? OR email=? COLLATE NOCASE", claims.sub, email);
-    if (existing && existing.google_sub !== claims.sub) throw Object.assign(new Error("อีเมลนี้ถูกผูกกับบัญชีอื่นแล้ว"), { status: 409 });
     const adminEmail = String(env.ADMIN_EMAIL || "").toLowerCase();
-    const role = (adminEmail && email === adminEmail) || existing?.role === "admin" || existing?.role === "owner" ? (existing?.role === "owner" ? "owner" : "admin") : "member";
+    const isConfiguredOwner = Boolean(adminEmail && email === adminEmail);
+    if (existing && existing.google_sub !== claims.sub && !(isConfiguredOwner && ["admin", "owner"].includes(existing.role))) {
+      throw Object.assign(new Error("อีเมลนี้ถูกผูกกับบัญชีอื่นแล้ว"), { status: 409 });
+    }
+    const role = isConfiguredOwner || existing?.role === "admin" || existing?.role === "owner"
+      ? (existing?.role === "owner" ? "owner" : "admin") : "member";
     const userId = existing?.id || id();
     if (existing) {
-      await run(env.DB, "UPDATE users SET name=COALESCE(NULLIF(name,''),?),avatar_url=?,role=?,updated_at=datetime('now') WHERE id=?", text(claims.name, 120), claims.picture || null, role, userId);
+      await run(env.DB, "UPDATE users SET google_sub=?,name=COALESCE(NULLIF(name,''),?),avatar_url=?,role=?,updated_at=datetime('now') WHERE id=?", claims.sub, text(claims.name, 120), claims.picture || null, role, userId);
     } else {
       await run(env.DB, "INSERT INTO users (id,google_sub,email,name,avatar_url,role,tier) VALUES (?,?,?,?,?,?, 'Member')", userId, claims.sub, email, text(claims.name, 120) || email.split("@")[0], claims.picture || null, role);
     }
