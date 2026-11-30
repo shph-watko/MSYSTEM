@@ -1,0 +1,8 @@
+# Copy to .dev.vars for local development. Never commit the real .dev.vars file.
+GOOGLE_CLIENT_ID=your-google-oauth-web-client-id
+ADMIN_EMAIL=owner@example.com
+THUNDER_API_KEY=your-thunder-api-key
+PROMPTPAY_MSISDN=08XXXXXXXX
+APP_SECRET=replace-with-a-long-random-secret
+GMAIL_USER=store@example.com
+GMAIL_APP_PASSWORD=your-google-app-password
