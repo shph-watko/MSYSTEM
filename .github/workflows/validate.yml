@@ -13,4 +13,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm run check
+      - name: Check Worker module
+        run: node --check src/index.js
+      - name: Check UI module
+        run: node --check src/ui.js
+      - name: Check inline browser JavaScript
+        run: node scripts/check-inline.mjs
