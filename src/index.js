@@ -814,6 +814,11 @@ async function routeApi(request, env, ctx) {
     await notify(env, user.id, "ส่งคำร้องเรียบร้อย", "ทีมงานได้รับคำร้องของคุณแล้ว", "info", "/member");
     return json({ ok: true, claim_id: claimId }, 201);
   }
+  if (path === "/api/content" && method === "GET") {
+    const type = text(url.searchParams.get("type"), 30);
+    const rows = await all(env.DB, "SELECT id,content_type,slug,title,content,image_key,sort_order,starts_at,ends_at FROM site_content WHERE is_active=1 AND (?='' OR content_type=?) AND (starts_at IS NULL OR starts_at<=datetime('now')) AND (ends_at IS NULL OR ends_at>=datetime('now')) ORDER BY sort_order,created_at DESC LIMIT 100", type, type);
+    return json({ ok: true, content: rows.map(row => ({ ...row, image_url: row.image_key ? "/api/media/" + encodeURIComponent(row.image_key) : null })) });
+  }
   if (path === "/api/reviews" && method === "POST") {
     const user = await needUser(request, env);
     const body = await request.json();
@@ -851,6 +856,62 @@ async function routeApi(request, env, ctx) {
   const adminPrefix = "/api/admin";
   if (path.startsWith(adminPrefix)) {
     const admin = await needAdmin(request, env);
+    if (path === "/api/admin/fulfillment-queue" && method === "GET") {
+      const type = text(url.searchParams.get("type"), 40);
+      const rows = await all(env.DB,
+        "SELECT o.*,u.name AS customer_name,u.email AS customer_email,(SELECT GROUP_CONCAT(product_name, ', ') FROM order_items WHERE order_id=o.id) AS items_summary,(SELECT GROUP_CONCAT(DISTINCT product_type) FROM order_items WHERE order_id=o.id) AS product_types FROM orders o JOIN users u ON u.id=o.user_id WHERE o.payment_status='paid' AND o.status IN ('processing','waiting_customer','on_hold') AND (?='' OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id=o.id AND oi.product_type=?)) ORDER BY o.created_at ASC LIMIT 250",
+        type, type
+      );
+      return json({ ok: true, orders: rows });
+    }
+    if (path === "/api/admin/payments" && method === "GET") {
+      const rows = await all(env.DB, "SELECT o.id,o.order_no,o.total,o.payment_status,o.status,o.payment_reference,o.payment_proof_key,o.created_at,u.name AS customer_name,u.email FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC LIMIT 300");
+      return json({ ok: true, payments: rows.map(row => ({ ...row, slip_url: row.payment_proof_key ? "/api/media/" + encodeURIComponent(row.payment_proof_key) : null })) });
+    }
+    if (path === "/api/admin/email-logs" && method === "GET") {
+      return json({ ok: true, email_logs: await all(env.DB, "SELECT e.*,u.name AS customer_name FROM email_logs e LEFT JOIN users u ON u.id=e.user_id ORDER BY e.created_at DESC LIMIT 300") });
+    }
+    if (path === "/api/admin/finance" && method === "GET") {
+      const [revenue,cost,expense,refund,commission] = await Promise.all([
+        first(env.DB, "SELECT COALESCE(SUM(total),0) AS amount FROM orders WHERE payment_status='paid'"),
+        first(env.DB, "SELECT COALESCE(SUM(oi.quantity*p.cost_price),0) AS amount FROM order_items oi JOIN products p ON p.id=oi.product_id JOIN orders o ON o.id=oi.order_id WHERE o.payment_status='paid'"),
+        first(env.DB, "SELECT COALESCE(SUM(amount),0) AS amount FROM expenses"),
+        first(env.DB, "SELECT COALESCE(SUM(requested_amount),0) AS amount FROM refund_claims WHERE status='refunded'"),
+        first(env.DB, "SELECT COALESCE(SUM(amount),0) AS amount FROM commissions WHERE status IN ('pending','available','paid')")
+      ]);
+      const recent = await all(env.DB, "SELECT * FROM expenses ORDER BY expense_date DESC,created_at DESC LIMIT 100");
+      return json({ ok: true, revenue:Number(revenue?.amount||0), cost:Number(cost?.amount||0), expenses:Number(expense?.amount||0), refunds:Number(refund?.amount||0), commissions:Number(commission?.amount||0), estimated_profit:Number(revenue?.amount||0)-Number(cost?.amount||0)-Number(expense?.amount||0)-Number(refund?.amount||0)-Number(commission?.amount||0), recent_expenses:recent });
+    }
+    if (path === "/api/admin/expenses" && method === "GET") return json({ ok: true, expenses: await all(env.DB, "SELECT e.*,u.name AS creator_name FROM expenses e LEFT JOIN users u ON u.id=e.created_by ORDER BY expense_date DESC,created_at DESC LIMIT 300") });
+    if (path === "/api/admin/expenses" && method === "POST") {
+      const b = await request.json();
+      if (!text(b.category,60) || !text(b.description,250) || money(b.amount)<=0) return fail("กรุณากรอกหมวดหมู่ รายละเอียด และยอดเงิน");
+      const expenseId=id();
+      await run(env.DB,"INSERT INTO expenses (id,category,description,amount,expense_date,reference,created_by) VALUES (?,?,?,?,?,?,?)",expenseId,text(b.category,60),text(b.description,250),money(b.amount),b.expense_date||new Date().toISOString().slice(0,10),text(b.reference,100),admin.id);
+      await activity(env,admin,"expense_created","expense",expenseId,{amount:money(b.amount)},request);
+      return json({ok:true,id:expenseId},201);
+    }
+    const expenseMatch=path.match(/^\/api\/admin\/expenses\/([^/]+)$/);
+    if(expenseMatch && method==="DELETE"){await run(env.DB,"DELETE FROM expenses WHERE id=?",decodeURIComponent(expenseMatch[1]));return json({ok:true})}
+    if (path === "/api/admin/content" && method === "GET") return json({ ok: true, content: await all(env.DB, "SELECT * FROM site_content ORDER BY content_type,sort_order,created_at DESC") });
+    if (path === "/api/admin/content" && method === "POST") {
+      const b=await request.json();const contentId=id();const title=text(b.title,160);const type=text(b.content_type,30);
+      if(!title||!["banner","announcement","faq","article"].includes(type))return fail("ข้อมูลเนื้อหาไม่ถูกต้อง");
+      const slug=toSlug(b.slug||title)+"-"+contentId.slice(0,5);
+      await run(env.DB,"INSERT INTO site_content (id,content_type,slug,title,content,image_key,is_active,sort_order,starts_at,ends_at) VALUES (?,?,?,?,?,?,?,?,?,?)",contentId,type,slug,title,text(b.content,5000),text(b.image_key,240)||null,b.is_active===false?0:1,money(b.sort_order),b.starts_at||null,b.ends_at||null);
+      await activity(env,admin,"content_created","site_content",contentId,{type},request);
+      return json({ok:true,id:contentId},201);
+    }
+    const contentMatch=path.match(/^\/api\/admin\/content\/([^/]+)$/);
+    if(contentMatch && method==="PATCH"){
+      const b=await request.json();
+      await run(env.DB,"UPDATE site_content SET title=?,content=?,image_key=?,is_active=?,sort_order=?,starts_at=?,ends_at=?,updated_at=datetime('now') WHERE id=?",text(b.title,160),text(b.content,5000),text(b.image_key,240)||null,b.is_active?1:0,money(b.sort_order),b.starts_at||null,b.ends_at||null,decodeURIComponent(contentMatch[1]));
+      return json({ok:true});
+    }
+    if (path === "/api/admin/categories" && method === "GET") return json({ ok: true, categories: await all(env.DB, "SELECT * FROM categories ORDER BY sort_order,name") });
+    if (path === "/api/admin/categories" && method === "PATCH") {
+      const b=await request.json();await run(env.DB,"UPDATE categories SET name=?,description=?,sort_order=?,is_active=? WHERE id=?",text(b.name,80),text(b.description,500),money(b.sort_order),b.is_active?1:0,text(b.id,80));return json({ok:true});
+    }
     if (path === "/api/admin/overview" && method === "GET") {
       const queries = await Promise.all([
         first(env.DB, "SELECT COALESCE(SUM(total),0) AS total,COUNT(*) AS count FROM orders WHERE payment_status='paid' AND date(created_at)=date('now')"),
@@ -896,7 +957,7 @@ async function routeApi(request, env, ctx) {
         if (!allowed.includes(status)) return fail("สถานะไม่ถูกต้อง");
         if (status === "completed") await completeOrder(env, orderId, admin, text(body.note, 500));
         else {
-          await run(env.DB, "UPDATE orders SET status=?,updated_at=datetime('now') WHERE id=?", status, orderId);
+          await run(env.DB, "UPDATE orders SET status=?,assigned_to=COALESCE(?,assigned_to),updated_at=datetime('now') WHERE id=?", status, body.assigned_to ? text(body.assigned_to,80) : null, orderId);
           await updateOrderEvent(env, orderId, admin.id, status, text(body.note, 500) || status);
           await notify(env, order.user_id, "อัปเดตสถานะคำสั่งซื้อ", "ออเดอร์ " + order.order_no + " มีการอัปเดตสถานะ", "info", "/orders/" + orderId);
         }
@@ -1157,47 +1218,11 @@ async function routeApi(request, env, ctx) {
   return fail("ไม่พบ API", 404);
 }
 
-export class OrderRealtime {
-  constructor(state, env) {
-    this.state = state;
-    this.env = env;
-    this.sessions = new Set();
-  }
-  async fetch(request) {
-    const upgrade = request.headers.get("Upgrade");
-    if (upgrade !== "websocket") return new Response("WebSocket required", { status: 426 });
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
-    server.accept();
-    this.sessions.add(server);
-    server.addEventListener("close", () => this.sessions.delete(server));
-    server.addEventListener("error", () => this.sessions.delete(server));
-    server.send(JSON.stringify({ type: "connected", at: iso() }));
-    return new Response(null, { status: 101, webSocket: client });
-  }
-  async broadcast(message) {
-    const payload = JSON.stringify(message);
-    for (const ws of this.sessions) {
-      try { ws.send(payload); } catch { this.sessions.delete(ws); }
-    }
-  }
-}
-
 export default {
   async fetch(request, env, ctx) {
     try {
       const url = new URL(request.url);
       if (url.pathname.startsWith("/api/")) {
-        // WebSocket clients are authenticated here before reaching the Durable Object.
-        if (url.pathname === "/api/live" && request.headers.get("Upgrade") === "websocket") {
-          const user = await needUser(request, env);
-          const hub = env.ORDER_REALTIME.get(env.ORDER_REALTIME.idFromName("store"));
-          const headers = new Headers(request.headers);
-          headers.set("x-msystem-user", user.id);
-          headers.set("x-msystem-role", user.role);
-          return hub.fetch(new Request("https://realtime.internal/connect", { headers }));
-        }
         return await routeApi(request, env, ctx);
       }
       const config = await first(env.DB, "SELECT value FROM settings WHERE key='store_name'");
@@ -1218,6 +1243,11 @@ export default {
     }
     await run(env.DB, "UPDATE flash_sales SET is_active=0 WHERE ends_at<datetime('now') AND is_active=1");
     await run(env.DB, "UPDATE commissions SET status='available' WHERE status='pending' AND created_at<datetime('now','-7 days')");
+    const lateOrders = await all(env.DB, "SELECT id,order_no,user_id FROM orders WHERE payment_status='paid' AND status IN ('processing','waiting_customer','on_hold') AND created_at<datetime('now','-1 day')");
+    for (const order of lateOrders) {
+      const exists = await first(env.DB, "SELECT id FROM alerts WHERE order_id=? AND alert_type='order_sla_late' AND status='open'", order.id);
+      if (!exists) await createAlert(env, "order_sla_late", "ออเดอร์ดำเนินการเกินกำหนด", "คำสั่งซื้อ " + order.order_no + " ค้างเกิน 24 ชั่วโมง", order.id, order.user_id, "warning");
+    }
     await run(env.DB, "UPDATE orders SET status='cancelled',payment_status='expired',updated_at=datetime('now') WHERE payment_status IN ('pending','verifying','review') AND payment_expires_at IS NOT NULL AND payment_expires_at<datetime('now') AND status IN ('pending_payment','payment_review')");
   }
 };
