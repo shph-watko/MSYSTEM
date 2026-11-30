@@ -183,7 +183,7 @@ async function sendGmail(env, to, subject, html) {
     await command("MAIL FROM:<" + env.GMAIL_USER + ">", [250]);
     await command("RCPT TO:<" + to + ">", [250, 251]);
     await command("DATA", [354]);
-    const fromName = "MSYSTEM";
+    const fromName = base64Utf8("MSYSTEM");
     const subject64 = base64Utf8(subject);
     const html64 = base64Lines(base64Utf8(html));
     const message = "From: =?UTF-8?B?" + fromName + "?= <" + env.GMAIL_USER + ">\r\n" +
@@ -415,6 +415,19 @@ async function createOrder(env, user, body, request) {
     subtotal += lineTotal;
     items.push({ product, qty, unit, lineTotal, options: safeJson(item.options_json, item.options || {}) });
   }
+  for (const item of items) {
+    const productType = String(item.product.product_type || "").toLowerCase();
+    if (productType.includes("game")) {
+      const playerId = text(item.options?.player_id || item.options?.uid, 80);
+      if (!playerId) throw new Error("กรุณากรอก UID / Player ID สำหรับสินค้าประเภทเติมเกม");
+      item.options.player_id = playerId;
+      item.options.server = text(item.options.server, 80);
+      item.options.player_name = text(item.options.player_name, 100);
+    }
+    if (productType.includes("app") && item.options?.recipient_email && !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(item.options.recipient_email)) {
+      throw new Error("อีเมลสำหรับรับบริการไม่ถูกต้อง");
+    }
+  }
   const membership = await first(env.DB, "SELECT * FROM memberships WHERE name=? AND is_active=1", user.tier);
   const memberDiscount = Math.floor(subtotal * (Number(membership?.discount_percent) || 0) / 100);
   const couponResult = await checkCoupon(env, text(body.coupon_code, 64).toUpperCase(), user.id, subtotal - memberDiscount);
@@ -558,19 +571,21 @@ async function routeApi(request, env, ctx) {
   }
   if (path === "/api/health") return json({ ok: true, service: "MSYSTEM", timestamp: iso() });
   if (path === "/api/config" && method === "GET") {
+    const csrf = randomToken(18);
     return json({
       ok: true,
       store_name: await getSetting(env, "store_name", "MSYSTEM"),
       announcement: await getSetting(env, "announcement", ""),
       support_email: await getSetting(env, "support_email", ""),
       google_client_id: env.GOOGLE_CLIENT_ID || "",
-      currency: await getSetting(env, "currency", "THB")
-    });
+      currency: await getSetting(env, "currency", "THB"),
+      csrf
+    }, 200, { "set-cookie": "mscsrf=" + csrf + "; Path=/; Secure; SameSite=Lax; Max-Age=3600" });
   }
   if (path === "/api/auth/google" && method === "POST") {
     const body = await request.json();
-    const csrfCookie = parseCookie(request.headers.get("cookie"), "g_csrf_token");
-    if (!csrfCookie || !body.g_csrf_token || csrfCookie !== body.g_csrf_token) return fail("ไม่ผ่านการตรวจสอบความปลอดภัยของ Google Sign-In", 403);
+    const csrfCookie = parseCookie(request.headers.get("cookie"), "mscsrf");
+    if (!csrfCookie || !body.csrf || csrfCookie !== body.csrf) return fail("ไม่ผ่านการตรวจสอบความปลอดภัยของ Google Sign-In", 403);
     const claims = await verifyGoogleToken(body.credential, env.GOOGLE_CLIENT_ID);
     const email = String(claims.email).toLowerCase();
     const existing = await first(env.DB, "SELECT * FROM users WHERE google_sub=? OR email=? COLLATE NOCASE", claims.sub, email);
@@ -899,8 +914,8 @@ async function routeApi(request, env, ctx) {
       const name = text(b.name, 140);
       if (!name || !Number.isFinite(Number(b.price))) return fail("กรุณากรอกชื่อสินค้าและราคา");
       await run(env.DB,
-        "INSERT INTO products (id,category_id,name,slug,description,product_type,price,compare_at_price,cost_price,reseller_price,stock_mode,stock_count,image_key,file_key,delivery_mode,duration_days,status,featured,sort_order) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        productId, b.category_id || null, name, toSlug(b.slug || name) + "-" + productId.slice(0, 5), text(b.description, 3000), text(b.product_type, 40) || "app_premium", money(b.price), b.compare_at_price == null ? null : money(b.compare_at_price), money(b.cost_price), b.reseller_price == null ? null : money(b.reseller_price), b.stock_mode || "unlimited", money(b.stock_count), text(b.image_key, 240) || null, text(b.file_key, 240) || null, String(b.product_type).toLowerCase().includes("game") ? "manual" : (b.delivery_mode === "auto" ? "auto" : "manual"), b.duration_days ? money(b.duration_days) : null, b.status || "active", b.featured ? 1 : 0, money(b.sort_order)
+        "INSERT INTO products (id,category_id,name,slug,description,product_type,price,compare_at_price,cost_price,reseller_price,stock_mode,stock_count,image_key,file_key,delivery_mode,duration_days,status,featured,sort_order,custom_fields_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        productId, b.category_id || null, name, toSlug(b.slug || name) + "-" + productId.slice(0, 5), text(b.description, 3000), text(b.product_type, 40) || "app_premium", money(b.price), b.compare_at_price == null ? null : money(b.compare_at_price), money(b.cost_price), b.reseller_price == null ? null : money(b.reseller_price), b.stock_mode || "unlimited", money(b.stock_count), text(b.image_key, 240) || null, text(b.file_key, 240) || null, String(b.product_type).toLowerCase().includes("game") ? "manual" : (b.delivery_mode === "auto" ? "auto" : "manual"), b.duration_days ? money(b.duration_days) : null, b.status || "active", b.featured ? 1 : 0, money(b.sort_order), JSON.stringify(Array.isArray(b.custom_fields) ? b.custom_fields.slice(0, 10) : [])
       );
       await activity(env, admin, "product_created", "product", productId, { name }, request);
       return json({ ok: true, id: productId }, 201);
@@ -914,8 +929,8 @@ async function routeApi(request, env, ctx) {
       const type = text(b.product_type ?? current.product_type, 40);
       const delivery = String(type).toLowerCase().includes("game") ? "manual" : (b.delivery_mode ?? current.delivery_mode);
       await run(env.DB,
-        "UPDATE products SET category_id=?,name=?,description=?,product_type=?,price=?,compare_at_price=?,cost_price=?,reseller_price=?,stock_mode=?,stock_count=?,image_key=?,file_key=?,delivery_mode=?,duration_days=?,status=?,featured=?,sort_order=?,updated_at=datetime('now') WHERE id=?",
-        b.category_id ?? current.category_id, text(b.name ?? current.name, 140), text(b.description ?? current.description, 3000), type, money(b.price ?? current.price), b.compare_at_price === undefined ? current.compare_at_price : (b.compare_at_price === null ? null : money(b.compare_at_price)), money(b.cost_price ?? current.cost_price), b.reseller_price === undefined ? current.reseller_price : (b.reseller_price === null ? null : money(b.reseller_price)), b.stock_mode ?? current.stock_mode, money(b.stock_count ?? current.stock_count), b.image_key ?? current.image_key, b.file_key ?? current.file_key, delivery === "auto" ? "auto" : "manual", b.duration_days === undefined ? current.duration_days : (b.duration_days ? money(b.duration_days) : null), b.status ?? current.status, b.featured === undefined ? current.featured : (b.featured ? 1 : 0), money(b.sort_order ?? current.sort_order), productId
+        "UPDATE products SET category_id=?,name=?,description=?,product_type=?,price=?,compare_at_price=?,cost_price=?,reseller_price=?,stock_mode=?,stock_count=?,image_key=?,file_key=?,delivery_mode=?,duration_days=?,status=?,featured=?,sort_order=?,custom_fields_json=?,updated_at=datetime('now') WHERE id=?",
+        b.category_id ?? current.category_id, text(b.name ?? current.name, 140), text(b.description ?? current.description, 3000), type, money(b.price ?? current.price), b.compare_at_price === undefined ? current.compare_at_price : (b.compare_at_price === null ? null : money(b.compare_at_price)), money(b.cost_price ?? current.cost_price), b.reseller_price === undefined ? current.reseller_price : (b.reseller_price === null ? null : money(b.reseller_price)), b.stock_mode ?? current.stock_mode, money(b.stock_count ?? current.stock_count), b.image_key ?? current.image_key, b.file_key ?? current.file_key, delivery === "auto" ? "auto" : "manual", b.duration_days === undefined ? current.duration_days : (b.duration_days ? money(b.duration_days) : null), b.status ?? current.status, b.featured === undefined ? current.featured : (b.featured ? 1 : 0), money(b.sort_order ?? current.sort_order), JSON.stringify(Array.isArray(b.custom_fields) ? b.custom_fields.slice(0, 10) : safeJson(current.custom_fields_json, [])), productId
       );
       await activity(env, admin, "product_updated", "product", productId, {}, request);
       return json({ ok: true });
@@ -1202,5 +1217,7 @@ export default {
       await notify(env, order.user_id, "คำสั่งซื้อหมดอายุ", "คำสั่งซื้อ " + order.order_no + " ถูกยกเลิกเนื่องจากไม่ชำระเงิน", "warning", "/orders");
     }
     await run(env.DB, "UPDATE flash_sales SET is_active=0 WHERE ends_at<datetime('now') AND is_active=1");
+    await run(env.DB, "UPDATE commissions SET status='available' WHERE status='pending' AND created_at<datetime('now','-7 days')");
+    await run(env.DB, "UPDATE orders SET status='cancelled',payment_status='expired',updated_at=datetime('now') WHERE payment_status IN ('pending','verifying','review') AND payment_expires_at IS NOT NULL AND payment_expires_at<datetime('now') AND status IN ('pending_payment','payment_review')");
   }
 };
