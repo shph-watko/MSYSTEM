@@ -1,4 +1,4 @@
-export const APP_HTML = String.raw\`<!doctype html>
+export const APP_HTML = String.raw`<!doctype html>
 <html lang="th">
 <head>
 <meta charset="utf-8">
@@ -194,4 +194,4 @@ window.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
 boot();
 </script>
 </body>
-</html>\`;
+</html>`;
